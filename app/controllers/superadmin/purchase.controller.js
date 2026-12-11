@@ -3252,12 +3252,286 @@ exports.edit = async (req, res) => {
       .status(errorCodes.default)
       .send(formatErrorResponse("Purchase not found"));
   }
-  res.send(
-    formatResponse(
-      await PurchaseEditCollection(purchase, req),
-      "Purchase edit details",
-    ),
-  );
+  let result = await PurchaseEditCollection(purchase, req);
+  result.own_supplier = isOwnSupplierPurchase(purchase, purchase.supplier);
+  if (purchase.is_approved == 1) {
+    // After approval only items still sitting in the owner's stock can change,
+    // and only on purchases from the owner's own supplier.
+    let userID = isManager(req) ? req.userId : await getWorkingUserID(req);
+    let inStockIds = result.own_supplier
+      ? await getEditableApprovedItemIds(purchase.id, userID)
+      : new Set();
+    result.products = result.products.map((p) => ({
+      ...p,
+      in_stock: inStockIds.has(p.id),
+    }));
+  }
+  res.send(formatResponse(result, "Purchase edit details"));
+};
+
+/**
+ * True when the purchase's supplier is a supplier account the purchaser added
+ * (not the super admin or another admin selling to them).
+ */
+const isOwnSupplierPurchase = (purchase, supplier) =>
+  !!supplier &&
+  supplier.role_id == getRoleId("supplier") &&
+  supplier.parent_id == purchase.user_id;
+
+const purchaseUserError = (message) =>
+  Object.assign(new Error(message), { isUserError: true });
+
+/**
+ * Purchase product ids of an accepted purchase that are still in the user's
+ * own stock as their own certificate row (not sold, transferred or returned).
+ */
+const getEditableApprovedItemIds = async (purchaseId, userID, t = null) => {
+  let stocks = await StockModel.findAll({
+    where: {
+      purchase_id: purchaseId,
+      user_id: userID,
+      quantity: { [Op.gt]: 0 },
+      certificate_no: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: "" }] },
+    },
+    attributes: ["purchase_product_id"],
+    transaction: t,
+  });
+  return new Set(stocks.map((s) => s.purchase_product_id));
+};
+
+/**
+ * Edit items of an accepted purchase: rewrites the purchase item, its stock
+ * row and stock materials, then recomputes the invoice totals and due.
+ */
+const updateApprovedPurchase = async (req, res, purchase, userID) => {
+  let data = req.body;
+  let products = data.products || [];
+
+  if (products.some((p) => !p.id || p.id == 0)) {
+    return res
+      .status(errorCodes.default)
+      .send(
+        formatErrorResponse("Items cannot be added to an accepted purchase."),
+      );
+  }
+  let edited = products.filter((p) => p.is_edited);
+  if (!edited.length) {
+    return res
+      .status(errorCodes.default)
+      .send(formatErrorResponse("No item changes to save."));
+  }
+
+  try {
+    await sequelize.transaction(async (t) => {
+      let editableIds = await getEditableApprovedItemIds(
+        purchase.id,
+        userID,
+        t,
+      );
+
+      for (let item of edited) {
+        let pp = await PurchaseProductModel.findOne({
+          where: { id: item.id, purchase_id: purchase.id },
+          transaction: t,
+        });
+        if (!pp) {
+          throw purchaseUserError("Item is not part of this purchase.");
+        }
+        let stock = editableIds.has(pp.id)
+          ? await StockModel.findOne({
+              where: {
+                purchase_id: purchase.id,
+                purchase_product_id: pp.id,
+                user_id: userID,
+                quantity: { [Op.gt]: 0 },
+              },
+              transaction: t,
+            })
+          : null;
+        if (!stock) {
+          throw purchaseUserError(
+            `Item ${pp.certificate_no || pp.id} is no longer in your stock, so it cannot be edited.`,
+          );
+        }
+
+        let certificate_no = cleanInput(item.certificate_no);
+        if (isEmpty(certificate_no)) {
+          throw purchaseUserError("Certificate # is required.");
+        }
+        if (certificate_no != stock.certificate_no) {
+          let duplicate = await StockModel.findOne({
+            where: { certificate_no: certificate_no, id: { [Op.ne]: stock.id } },
+            transaction: t,
+          });
+          if (duplicate) {
+            throw purchaseUserError(
+              `Certificate # ${certificate_no} is duplicate.`,
+            );
+          }
+        }
+
+        let materials = item.materials || [];
+        if (!materials.length) {
+          throw purchaseUserError("Item must have at least one material.");
+        }
+
+        let current_image = null;
+        if (
+          typeof item.current_image === "string" &&
+          item.current_image.startsWith("data:")
+        ) {
+          let image_path = await base64FileUpload(item.current_image, "products");
+          if (image_path) current_image = image_path.path;
+        }
+
+        let total_weight = weightFormat(
+          String(item.total_weight ?? "").replace(/[^0-9.]/g, ""),
+        );
+        let ppObj = {
+          size_id: item.size_id || null,
+          certificate_no: certificate_no,
+          total_weight: total_weight,
+          sub_price: priceFormat(item.sub_price),
+          making_charge: priceFormat(item.making_charge),
+          rep: priceFormat(item.rep),
+          tax: priceFormat(item.tax),
+          total: priceFormat(item.total),
+        };
+        if (current_image) ppObj.current_image = current_image;
+        await PurchaseProductModel.update(ppObj, {
+          where: { id: pp.id },
+          transaction: t,
+        });
+
+        let product = pp.product_id
+          ? await ProductModel.findByPk(pp.product_id, { transaction: t })
+          : null;
+        let category_id = product ? product.category_id : null;
+
+        await PurchaseProductMaterialModel.destroy({
+          where: { purchase_id: purchase.id, purchase_product_id: pp.id },
+          transaction: t,
+        });
+        await StockMaterialModel.destroy({
+          where: { stock_id: stock.id },
+          transaction: t,
+        });
+        for (let m of materials) {
+          await PurchaseProductMaterialModel.create(
+            {
+              purchase_id: purchase.id,
+              purchase_product_id: pp.id,
+              material_id: m.material_id,
+              weight: weightFormat(m.weight),
+              pakka_weight: weightFormat(m.pakka_weight),
+              quantity: m.quantity || 0,
+              purity_id: m.purity_id,
+              unit_id: m.unit_id,
+              rate: m.rate,
+              amount: m.amount,
+            },
+            { transaction: t },
+          );
+
+          let weight_in_gram = m.weight_in_gram;
+          if (isEmpty(weight_in_gram) || isNaN(parseFloat(weight_in_gram))) {
+            let unit = await UnitModel.findByPk(m.unit_id, { transaction: t });
+            weight_in_gram = unit ? convertUnitToGram(unit.name, m.weight) : 0;
+          }
+          await StockMaterialModel.create(
+            {
+              stock_id: stock.id,
+              material_id: m.material_id,
+              weight: weightFormat(m.weight),
+              weight_in_gram: weightFormat(weight_in_gram),
+              quantity: m.quantity || 0,
+              purity_id: m.purity_id,
+              unit_id: m.unit_id,
+              category_id: category_id,
+            },
+            { transaction: t },
+          );
+        }
+
+        let stockObj = {
+          certificate_no: certificate_no,
+          size_id: item.size_id || null,
+          purity_id: materials[0].purity_id || null,
+          total_weight: total_weight,
+        };
+        if (current_image) stockObj.current_image = current_image;
+        await StockModel.update(stockObj, {
+          where: { id: stock.id },
+          transaction: t,
+        });
+      }
+
+      // invoice totals from the stored items, same formula as update()
+      let rows = await PurchaseProductModel.findAll({
+        where: { purchase_id: purchase.id },
+        transaction: t,
+      });
+      let total_amount = 0,
+        tax = 0,
+        taxable_amount = 0;
+      for (let r of rows) {
+        let sub_price = parseFloat(r.sub_price) || 0;
+        let making_charge = parseFloat(r.making_charge) || 0;
+        let rowTax = parseFloat(r.tax) || 0;
+        total_amount += parseFloat(r.total) || sub_price + making_charge + rowTax;
+        tax += rowTax;
+        taxable_amount += sub_price + making_charge;
+      }
+      let total_payable = priceFormat(
+        total_amount -
+          (parseFloat(purchase.discount) || 0) -
+          (parseFloat(purchase.return_amount) || 0),
+      );
+      let paid_amount = parseFloat(purchase.paid_amount) || 0;
+      if (total_payable < paid_amount) {
+        throw purchaseUserError(
+          `New invoice total ${total_payable} is less than the ${priceFormat(paid_amount)} already paid.`,
+        );
+      }
+      let due_amount = priceFormat(total_payable - paid_amount);
+
+      let req_data = !isEmpty(purchase.req_data)
+        ? decodeFromStorage(purchase.req_data)
+        : null;
+      if (req_data && Array.isArray(req_data.products)) {
+        req_data.products = req_data.products.map((p) => {
+          let e = edited.find((x) => x.id == p.id);
+          return e ? { ...p, ...e, current_image: p.current_image } : p;
+        });
+      }
+
+      await PurchaseModel.update(
+        {
+          notes: data.notes,
+          total_amount: priceFormat(total_amount),
+          tax: priceFormat(tax),
+          taxable_amount: priceFormat(taxable_amount),
+          bill_amount: total_payable,
+          total_payable: total_payable,
+          due_amount: due_amount,
+          status: due_amount > 0 ? "due" : "paid",
+          ...(req_data ? { req_data: encodeForStorage(req_data) } : {}),
+        },
+        { where: { id: purchase.id }, transaction: t },
+      );
+    });
+  } catch (error) {
+    if (error.isUserError) {
+      return res
+        .status(errorCodes.default)
+        .send(formatErrorResponse(error.message));
+    }
+    addLog("err: " + error.toString());
+    return res
+      .status(errorCodes.default)
+      .send(formatErrorResponse("Purchase does not update due to some error"));
+  }
+  res.send(formatResponse([], "Purchase and stock updated successfully!"));
 };
 
 /**
@@ -3269,13 +3543,23 @@ exports.edit = async (req, res) => {
 exports.update = async (req, res) => {
   let userID = isManager(req) ? req.userId : await getWorkingUserID(req);
   let purchase = await PurchaseModel.findOne({
-    where: { id: req.params.id, user_id: userID, is_approved: 0 },
+    where: { id: req.params.id, user_id: userID, is_approved: [0, 1] },
   });
 
   if (!purchase) {
     return res
       .status(errorCodes.default)
       .send(formatErrorResponse("Purchase is not found."));
+  }
+
+  if (purchase.is_approved == 1) {
+    let supplier = await UserModel.findByPk(purchase.supplier_id);
+    if (!isEmpty(purchase.sale_id) || !isOwnSupplierPurchase(purchase, supplier)) {
+      return res
+        .status(errorCodes.default)
+        .send(formatErrorResponse("You can't edit this purchase."));
+    }
+    return updateApprovedPurchase(req, res, purchase, userID);
   }
 
   let data = req.body;

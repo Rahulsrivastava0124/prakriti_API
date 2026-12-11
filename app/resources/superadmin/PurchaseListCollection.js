@@ -5,6 +5,7 @@ const { Op } = require("sequelize");
 const PaymentModel = db.payments;
 const {PaymentCollection} = require("@resources/superadmin/PaymentCollection");
 const PurchaseProductModel = db.purchase_products;
+const { getRoleId } = require("@library/common");
 
 const PurchaseListCollection = async(data, loadPayments) => {
     if(isObject(data)){
@@ -82,7 +83,9 @@ const getModelObject = async(data, loadPayments, counts = null) => {
         is_approved: data.is_approved,
         is_assigned: data.is_assigned,
         no_of_products: no_of_products,
-        created_myself: isEmpty(data.sale_id) ? true : false
+        created_myself: isEmpty(data.sale_id) ? true : false,
+        // supplier account added by the purchaser itself (gates edit after acceptance)
+        own_supplier: !!data.supplier && data.supplier.role_id == getRoleId("supplier") && data.supplier.parent_id == data.user_id
     }
 }
 
