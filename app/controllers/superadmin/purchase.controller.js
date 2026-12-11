@@ -3447,6 +3447,75 @@ exports.update = async (req, res) => {
           }
         } else {
           ppIds.push(thisItem.id);
+
+          // existing row edited on the invoice: rewrite it and its materials
+          if (thisItem.is_edited) {
+            let existingProduct = await PurchaseProductModel.findOne({
+              where: { id: thisItem.id, purchase_id: purchase.id },
+              transaction: t,
+            });
+            if (!existingProduct) {
+              throw new Error(
+                "Purchase product " + thisItem.id + " is not in this purchase",
+              );
+            }
+
+            let updateObj = {
+              product_id: isEmpty(thisItem.product_id)
+                ? null
+                : thisItem.product_id,
+              worker_id: thisItem.worker_id || null,
+              size_id: thisItem.size_id || null,
+              certificate_no: cleanInput(thisItem.certificate_no),
+              total_weight: weightFormat(thisItem.total_weight),
+              sub_price: priceFormat(thisItem.sub_price),
+              making_charge: priceFormat(thisItem.making_charge),
+              rep: priceFormat(thisItem.rep),
+              tax: priceFormat(thisItem.tax),
+              total: priceFormat(thisItem.total),
+            };
+            // only a newly picked image arrives as base64; keep the old one otherwise
+            if (
+              typeof thisItem.current_image === "string" &&
+              thisItem.current_image.startsWith("data:")
+            ) {
+              let image_path = await base64FileUpload(
+                thisItem.current_image,
+                "products",
+              );
+              if (image_path) updateObj.current_image = image_path.path;
+            }
+            await PurchaseProductModel.update(updateObj, {
+              where: { id: existingProduct.id },
+              transaction: t,
+            });
+
+            await PurchaseProductMaterialModel.destroy({
+              where: {
+                purchase_id: purchase.id,
+                purchase_product_id: existingProduct.id,
+              },
+              transaction: t,
+            });
+            for (let x = 0; x < (thisItem.materials || []).length; x++) {
+              let m = thisItem.materials[x];
+              await PurchaseProductMaterialModel.create(
+                {
+                  purchase_id: purchase.id,
+                  purchase_product_id: existingProduct.id,
+                  material_id: m.material_id,
+                  weight: weightFormat(m.weight),
+                  pakka_weight: weightFormat(m.pakka_weight),
+                  quantity: m.quantity || 0,
+                  purity_id: m.purity_id,
+                  unit_id: m.unit_id,
+                  rate: m.rate,
+                  amount: m.amount,
+                },
+                { transaction: t },
+              );
+            }
+          }
         }
 
         // if (!isEmpty(worker_id)) {
