@@ -4839,6 +4839,8 @@ exports.returnSaleNew = async (req, res) => {
           },
           { where: { id: saleReturnObj.id }, transaction: t },
         );
+        // the return is settled here, so the sale/purchase status below must be "returned"
+        return_status = "completed";
         compactLog(
           "---------------------- ReturnModel update ----------------------",
         );
