@@ -3944,8 +3944,29 @@ exports.returnSaleNew = async (req, res) => {
             }
           }
 
+          // the seller's own row was deleted on sale - keep its purchase link
+          // so the piece shows in stock on that purchase again
+          let soldStock = !isEmpty(return_data.products[i].certificate_no)
+            ? await StockModel.findOne({
+                where: {
+                  certificate_no: cleanInput(
+                    return_data.products[i].certificate_no,
+                  ),
+                  user_id: req.userId,
+                  purchase_id: { [Op.ne]: null },
+                },
+                order: [["id", "DESC"]],
+                paranoid: false,
+                transaction: t,
+              })
+            : null;
+
           stock = await StockModel.create(
             {
+              purchase_id: soldStock ? soldStock.purchase_id : null,
+              purchase_product_id: soldStock
+                ? soldStock.purchase_product_id
+                : null,
               product_id: return_data.products[i].product_id,
               size_id: return_data.products[i].size_id || null,
               purity_id: return_data.products[i].materials[0].purity_id,
